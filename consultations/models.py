@@ -41,6 +41,7 @@ class ConsultationSession(models.Model):
     per_minute_cost = models.DecimalField(max_digits=10, decimal_places=2)
     started_at = models.DateTimeField(null=True, blank=True)
     ended_at = models.DateTimeField(null=True, blank=True)
+    talk_seconds = models.PositiveIntegerField(default=0)
     billed_minutes = models.PositiveIntegerField(default=0)
     total_billed = models.DecimalField(
         max_digits=12,

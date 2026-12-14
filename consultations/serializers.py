@@ -34,6 +34,7 @@ class ConsultationSessionSerializer(serializers.ModelSerializer):
             "per_minute_cost",
             "started_at",
             "ended_at",
+            "talk_seconds",
             "billed_minutes",
             "total_billed",
             "ended_by",

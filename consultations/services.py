@@ -1,6 +1,7 @@
+from datetime import timedelta
 from decimal import Decimal
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from accounts.models import User
@@ -8,6 +9,7 @@ from consultations.models import BillingRecord, ConsultationSession
 from wallet.models import Wallet
 
 MINIMUM_START_MINUTES = 5
+INSUFFICIENT_BALANCE_REASON = "Insufficient Balance"
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     ConsultationSession.Status.UNASSIGNED: {
@@ -101,6 +103,8 @@ def start_session(session_id: int, acting_user: User) -> ConsultationSession:
 
     _validate_transition(session, ConsultationSession.Status.IN_PROGRESS)
 
+    wallet, _ = Wallet.objects.select_for_update().get_or_create(user=acting_user)
+
     has_active = (
         ConsultationSession.objects.filter(
             user=acting_user,
@@ -112,7 +116,6 @@ def start_session(session_id: int, acting_user: User) -> ConsultationSession:
     if has_active:
         raise SessionError("User already has an active in_progress session.")
 
-    wallet, _ = Wallet.objects.select_for_update().get_or_create(user=acting_user)
     required_balance = session.per_minute_cost * MINIMUM_START_MINUTES
     if wallet.balance < required_balance:
         raise InsufficientStartBalanceError(
@@ -121,8 +124,49 @@ def start_session(session_id: int, acting_user: User) -> ConsultationSession:
 
     session.status = ConsultationSession.Status.IN_PROGRESS
     session.started_at = timezone.now()
-    session.save(update_fields=["status", "started_at", "updated_at"])
+    try:
+        with transaction.atomic():
+            session.save(update_fields=["status", "started_at", "updated_at"])
+    except IntegrityError as exc:
+        raise SessionError("You already have a session in progress.") from exc
     return session
+
+
+def _billable_minutes(elapsed_seconds: int) -> int:
+    return (elapsed_seconds + 59) // 60
+
+
+def _charge_unbilled_minutes(
+    session: ConsultationSession,
+    wallet: Wallet,
+    target_minutes: int,
+) -> tuple[int, bool]:
+    """Charge unbilled minutes up to target_minutes on already-locked rows.
+
+    Returns (newly_billed, balance_ran_out).
+    """
+    newly_billed = 0
+    balance_ran_out = False
+
+    for minute_number in range(session.billed_minutes + 1, target_minutes + 1):
+        if BillingRecord.objects.filter(session=session, minute_number=minute_number).exists():
+            continue
+
+        if wallet.balance < session.per_minute_cost:
+            balance_ran_out = True
+            break
+
+        wallet.balance -= session.per_minute_cost
+        BillingRecord.objects.create(
+            session=session,
+            minute_number=minute_number,
+            amount=session.per_minute_cost,
+        )
+        session.billed_minutes += 1
+        session.total_billed += session.per_minute_cost
+        newly_billed += 1
+
+    return newly_billed, balance_ran_out
 
 
 @transaction.atomic
@@ -132,7 +176,7 @@ def end_session(
     ended_by: str,
     reason: str | None = None,
 ) -> ConsultationSession:
-    """End an in-progress session by user, provider, or system."""
+    """End an in-progress session by user, provider, or system, billing unbilled time."""
     session = ConsultationSession.objects.select_for_update().get(pk=session_id)
 
     if ended_by == ConsultationSession.EndedBy.USER:
@@ -149,11 +193,42 @@ def end_session(
         raise SessionError("Invalid ended_by actor.")
 
     _validate_transition(session, ConsultationSession.Status.COMPLETED)
+    if session.started_at is None:
+        raise SessionError("Active session is missing started_at timestamp.")
+
+    wallet, _ = Wallet.objects.select_for_update().get_or_create(user=session.user)
+    effective_now = timezone.now()
+    elapsed_seconds = max(0, int((effective_now - session.started_at).total_seconds()))
+    target_minutes = _billable_minutes(elapsed_seconds)
+
+    newly_billed, balance_ran_out = _charge_unbilled_minutes(session, wallet, target_minutes)
+    if newly_billed > 0:
+        wallet.save(update_fields=["balance", "updated_at"])
+
     session.status = ConsultationSession.Status.COMPLETED
-    session.ended_at = timezone.now()
-    session.ended_by = ended_by
-    session.end_reason = reason
-    session.save(update_fields=["status", "ended_at", "ended_by", "end_reason", "updated_at"])
+    if balance_ran_out:
+        session.ended_by = ConsultationSession.EndedBy.SYSTEM
+        session.end_reason = INSUFFICIENT_BALANCE_REASON
+        session.talk_seconds = session.billed_minutes * 60
+        session.ended_at = session.started_at + timedelta(seconds=session.talk_seconds)
+    else:
+        session.ended_by = ended_by
+        session.end_reason = reason
+        session.talk_seconds = elapsed_seconds
+        session.ended_at = effective_now
+
+    session.save(
+        update_fields=[
+            "status",
+            "ended_at",
+            "talk_seconds",
+            "ended_by",
+            "end_reason",
+            "billed_minutes",
+            "total_billed",
+            "updated_at",
+        ]
+    )
     return session
 
 
@@ -200,34 +275,20 @@ def bill_active_session(session_id: int, as_of=None) -> tuple[ConsultationSessio
 
     effective_now = as_of or timezone.now()
     elapsed_seconds = max(0, int((effective_now - session.started_at).total_seconds()))
-    elapsed_minutes = elapsed_seconds // 60
+    elapsed_minutes = _billable_minutes(elapsed_seconds)
 
     if elapsed_minutes <= session.billed_minutes:
         return session, 0
 
     wallet, _ = Wallet.objects.select_for_update().get_or_create(user=session.user)
-    newly_billed = 0
+    newly_billed, balance_ran_out = _charge_unbilled_minutes(session, wallet, elapsed_minutes)
 
-    for minute_number in range(session.billed_minutes + 1, elapsed_minutes + 1):
-        if BillingRecord.objects.filter(session=session, minute_number=minute_number).exists():
-            continue
-
-        if wallet.balance < session.per_minute_cost:
-            session.status = ConsultationSession.Status.COMPLETED
-            session.ended_at = effective_now
-            session.ended_by = ConsultationSession.EndedBy.SYSTEM
-            session.end_reason = "Insufficient Balance"
-            break
-
-        wallet.balance -= session.per_minute_cost
-        BillingRecord.objects.create(
-            session=session,
-            minute_number=minute_number,
-            amount=session.per_minute_cost,
-        )
-        session.billed_minutes += 1
-        session.total_billed += session.per_minute_cost
-        newly_billed += 1
+    if balance_ran_out:
+        session.status = ConsultationSession.Status.COMPLETED
+        session.ended_by = ConsultationSession.EndedBy.SYSTEM
+        session.end_reason = INSUFFICIENT_BALANCE_REASON
+        session.talk_seconds = session.billed_minutes * 60
+        session.ended_at = session.started_at + timedelta(seconds=session.talk_seconds)
 
     if newly_billed > 0:
         wallet.save(update_fields=["balance", "updated_at"])
@@ -236,6 +297,7 @@ def bill_active_session(session_id: int, as_of=None) -> tuple[ConsultationSessio
         update_fields=[
             "status",
             "ended_at",
+            "talk_seconds",
             "ended_by",
             "end_reason",
             "billed_minutes",
