@@ -1,0 +1,177 @@
+from decimal import Decimal
+
+from django.db import transaction
+from django.utils import timezone
+
+from accounts.models import User
+from consultations.models import ConsultationSession
+from wallet.models import Wallet
+
+MINIMUM_START_MINUTES = 5
+
+ALLOWED_TRANSITIONS: dict[str, set[str]] = {
+    ConsultationSession.Status.UNASSIGNED: {
+        ConsultationSession.Status.ASSIGNED,
+        ConsultationSession.Status.CANCELLED,
+    },
+    ConsultationSession.Status.ASSIGNED: {
+        ConsultationSession.Status.ACCEPTED_BY_PROVIDER,
+        ConsultationSession.Status.CANCELLED,
+    },
+    ConsultationSession.Status.ACCEPTED_BY_PROVIDER: {
+        ConsultationSession.Status.IN_PROGRESS,
+        ConsultationSession.Status.CANCELLED,
+    },
+    ConsultationSession.Status.IN_PROGRESS: {
+        ConsultationSession.Status.COMPLETED,
+    },
+    ConsultationSession.Status.COMPLETED: set(),
+    ConsultationSession.Status.CANCELLED: set(),
+}
+
+
+class SessionError(Exception):
+    """Base domain error for consultation session operations."""
+
+
+class InvalidTransitionError(SessionError):
+    """Raised when an operation violates the session state machine."""
+
+
+class InsufficientStartBalanceError(SessionError):
+    """Raised when the user's wallet lacks 5x per_minute_cost to start."""
+
+
+def _validate_transition(session: ConsultationSession, target_status: str) -> None:
+    allowed = ALLOWED_TRANSITIONS.get(session.status, set())
+    if target_status not in allowed:
+        raise InvalidTransitionError(
+            f"Cannot transition session from '{session.status}' to '{target_status}'."
+        )
+
+
+def create_session(user: User, per_minute_cost: Decimal) -> ConsultationSession:
+    """Create a new unassigned consultation session."""
+    if user.role != User.Role.USER:
+        raise SessionError("Only users with the USER role can create a session.")
+    if per_minute_cost <= Decimal("0.00"):
+        raise SessionError("Per-minute cost must be greater than zero.")
+    return ConsultationSession.objects.create(
+        user=user,
+        per_minute_cost=per_minute_cost,
+        status=ConsultationSession.Status.UNASSIGNED,
+    )
+
+
+@transaction.atomic
+def assign_session(session_id: int, acting_user: User, provider: User) -> ConsultationSession:
+    """Assign a provider to an unassigned session."""
+    session = ConsultationSession.objects.select_for_update().get(pk=session_id)
+    if session.user_id != acting_user.id:
+        raise SessionError("You do not own this consultation session.")
+    if provider.role != User.Role.PROVIDER:
+        raise SessionError("Assigned account must have the PROVIDER role.")
+
+    _validate_transition(session, ConsultationSession.Status.ASSIGNED)
+    session.provider = provider
+    session.status = ConsultationSession.Status.ASSIGNED
+    session.save(update_fields=["provider", "status", "updated_at"])
+    return session
+
+
+@transaction.atomic
+def accept_session(session_id: int, provider: User) -> ConsultationSession:
+    """Provider accepts an assigned session."""
+    session = ConsultationSession.objects.select_for_update().get(pk=session_id)
+    if provider.role != User.Role.PROVIDER or session.provider_id != provider.id:
+        raise SessionError("Only the assigned provider can accept this session.")
+
+    _validate_transition(session, ConsultationSession.Status.ACCEPTED_BY_PROVIDER)
+    session.status = ConsultationSession.Status.ACCEPTED_BY_PROVIDER
+    session.save(update_fields=["status", "updated_at"])
+    return session
+
+
+@transaction.atomic
+def start_session(session_id: int, acting_user: User) -> ConsultationSession:
+    """Start an accepted session if the user has no active session and >= 5x balance."""
+    session = ConsultationSession.objects.select_for_update().get(pk=session_id)
+    if session.user_id != acting_user.id:
+        raise SessionError("Only the session owner can start the session.")
+
+    _validate_transition(session, ConsultationSession.Status.IN_PROGRESS)
+
+    has_active = (
+        ConsultationSession.objects.filter(
+            user=acting_user,
+            status=ConsultationSession.Status.IN_PROGRESS,
+        )
+        .exclude(pk=session.pk)
+        .exists()
+    )
+    if has_active:
+        raise SessionError("User already has an active in_progress session.")
+
+    wallet, _ = Wallet.objects.select_for_update().get_or_create(user=acting_user)
+    required_balance = session.per_minute_cost * MINIMUM_START_MINUTES
+    if wallet.balance < required_balance:
+        raise InsufficientStartBalanceError(
+            f"Minimum balance of {required_balance} is required to start this session."
+        )
+
+    session.status = ConsultationSession.Status.IN_PROGRESS
+    session.started_at = timezone.now()
+    session.save(update_fields=["status", "started_at", "updated_at"])
+    return session
+
+
+@transaction.atomic
+def end_session(
+    session_id: int,
+    actor: User | None,
+    ended_by: str,
+    reason: str | None = None,
+) -> ConsultationSession:
+    """End an in-progress session by user, provider, or system."""
+    session = ConsultationSession.objects.select_for_update().get(pk=session_id)
+
+    if ended_by == ConsultationSession.EndedBy.USER:
+        if actor is None or session.user_id != actor.id:
+            raise SessionError("Only the session owner can end this session.")
+        reason = reason or "Ended by user"
+    elif ended_by == ConsultationSession.EndedBy.PROVIDER:
+        if actor is None or session.provider_id != actor.id:
+            raise SessionError("Only the assigned provider can end this session.")
+        reason = reason or "Ended by provider"
+    elif ended_by == ConsultationSession.EndedBy.SYSTEM:
+        reason = reason or "Ended by system"
+    else:
+        raise SessionError("Invalid ended_by actor.")
+
+    _validate_transition(session, ConsultationSession.Status.COMPLETED)
+    session.status = ConsultationSession.Status.COMPLETED
+    session.ended_at = timezone.now()
+    session.ended_by = ended_by
+    session.end_reason = reason
+    session.save(update_fields=["status", "ended_at", "ended_by", "end_reason", "updated_at"])
+    return session
+
+
+@transaction.atomic
+def cancel_session(session_id: int, acting_user: User) -> ConsultationSession:
+    """Cancel a session before it starts."""
+    session = ConsultationSession.objects.select_for_update().get(pk=session_id)
+    if acting_user.id not in {session.user_id, session.provider_id}:
+        raise SessionError("You are not a participant in this session.")
+
+    _validate_transition(session, ConsultationSession.Status.CANCELLED)
+    session.status = ConsultationSession.Status.CANCELLED
+    session.ended_at = timezone.now()
+    session.ended_by = (
+        ConsultationSession.EndedBy.USER
+        if acting_user.id == session.user_id
+        else ConsultationSession.EndedBy.PROVIDER
+    )
+    session.end_reason = "Cancelled"
+    session.save(update_fields=["status", "ended_at", "ended_by", "end_reason", "updated_at"])
+    return session
