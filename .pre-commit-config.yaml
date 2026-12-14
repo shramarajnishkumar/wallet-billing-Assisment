@@ -6,12 +6,14 @@ repos:
         entry: .venv/Scripts/ruff.exe check --fix
         language: system
         types: [python]
+        exclude: /migrations/
 
       - id: ruff-format
         name: ruff format
         entry: .venv/Scripts/ruff.exe format
         language: system
         types: [python]
+        exclude: /migrations/
 
       - id: detect-secrets
         name: detect-secrets
