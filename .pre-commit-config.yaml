@@ -1,0 +1,27 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff
+        name: ruff lint
+        entry: .venv/Scripts/ruff.exe check --fix
+        language: system
+        types: [python]
+
+      - id: ruff-format
+        name: ruff format
+        entry: .venv/Scripts/ruff.exe format
+        language: system
+        types: [python]
+
+      - id: detect-secrets
+        name: detect-secrets
+        entry: .venv/Scripts/detect-secrets-hook.exe --baseline .secrets.baseline
+        language: system
+        exclude: ^(\.env\.example|requirements\.txt|\.secrets\.baseline)$
+
+      - id: block-env-files
+        name: block .env files from commit
+        entry: '.venv/Scripts/python.exe -c "import sys; sys.exit(1 if len(sys.argv) > 1 else 0)"'
+        language: system
+        files: (^|/)(\.env(\..*)?)$
+        exclude: ^\.env\.example$
