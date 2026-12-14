@@ -1,6 +1,8 @@
+from email.charset import Charset
+
 from django.conf import settings
 from django.contrib.auth.tokens import default_token_generator
-from django.core.mail import send_mail
+from django.core.mail import EmailMessage
 from django.urls import reverse
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
@@ -14,6 +16,19 @@ class AuthError(Exception):
     """Domain error raised for invalid verification or OAuth tokens."""
 
 
+class _UnwrappedEmailMessage(EmailMessage):
+    """Avoid quoted-printable 76-char line wrapping that splits verification URLs."""
+
+    def message(self, *args, **kwargs):
+        msg = super().message(*args, **kwargs)
+        if msg.get_content_type() == "text/plain":
+            charset = Charset("utf-8")
+            charset.body_encoding = None
+            msg.replace_header("Content-Transfer-Encoding", "8bit")
+            msg.set_payload(self.body, charset=charset)
+        return msg
+
+
 def send_verification_email(user: User, request) -> str:
     """Generate a signed verification link and send it to the user's email."""
     uidb64 = urlsafe_base64_encode(force_bytes(user.pk))
@@ -24,16 +39,15 @@ def send_verification_email(user: User, request) -> str:
     )
     verification_url = request.build_absolute_uri(relative_url)
 
-    send_mail(
+    _UnwrappedEmailMessage(
         subject="Verify your email address",
-        message=(
+        body=(
             "Welcome! Please verify your email address by opening the link below:\n\n"
             f"{verification_url}\n"
         ),
         from_email=settings.DEFAULT_FROM_EMAIL,
-        recipient_list=[user.email],
-        fail_silently=False,
-    )
+        to=[user.email],
+    ).send(fail_silently=False)
     return verification_url
 
 

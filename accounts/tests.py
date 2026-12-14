@@ -46,6 +46,7 @@ class TestEmailRegistrationAndVerification:
         # Extract verification path from the email body
         match = re.search(r"(/api/auth/verify-email/[^/\s]+/[^/\s]+/)", mail.outbox[0].body)
         assert match is not None
+        assert "=\n" not in mail.outbox[0].message().as_string()
         verify_resp = self.client.get(match.group(1))
         assert verify_resp.status_code == status.HTTP_200_OK
 
