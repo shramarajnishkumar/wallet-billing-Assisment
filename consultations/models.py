@@ -73,3 +73,30 @@ class ConsultationSession(models.Model):
 
     def __str__(self) -> str:
         return f"Session({self.id}: {self.status})"
+
+
+class BillingRecord(models.Model):
+    """Per-minute charge ledger ensuring each billable minute is charged at most once."""
+
+    session = models.ForeignKey(
+        ConsultationSession,
+        on_delete=models.CASCADE,
+        related_name="billing_records",
+    )
+    minute_number = models.PositiveIntegerField()
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    billed_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["minute_number"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["session", "minute_number"],
+                name="unique_billing_per_session_minute",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return (
+            f"BillingRecord(session={self.session_id}, min={self.minute_number}, amt={self.amount})"
+        )

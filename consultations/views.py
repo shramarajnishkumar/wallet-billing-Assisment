@@ -17,6 +17,7 @@ from consultations.services import (
     SessionError,
     accept_session,
     assign_session,
+    bill_active_session,
     cancel_session,
     create_session,
     end_session,
@@ -145,3 +146,29 @@ class SessionCancelView(APIView):
         except SessionError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(ConsultationSessionSerializer(session).data, status=status.HTTP_200_OK)
+
+
+class SessionBillView(APIView):
+    """Trigger synchronous per-minute billing for an active session."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, pk: int):
+        session_obj = get_object_or_404(ConsultationSession, pk=pk)
+        if request.user.id not in {session_obj.user_id, session_obj.provider_id}:
+            return Response(
+                {"detail": "You are not a participant in this session."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        try:
+            session, newly_billed = bill_active_session(session_id=pk)
+        except SessionError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(
+            {
+                "session": ConsultationSessionSerializer(session).data,
+                "newly_billed_minutes": newly_billed,
+            },
+            status=status.HTTP_200_OK,
+        )

@@ -1,12 +1,15 @@
+from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
 import pytest
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
 
 from accounts.models import User
-from consultations.models import ConsultationSession
+from consultations.models import BillingRecord, ConsultationSession
 from wallet.models import Wallet
 
 
@@ -111,3 +114,124 @@ class TestSessionStateMachine:
         assert end_first.status_code == status.HTTP_200_OK
         assert end_first.data["status"] == ConsultationSession.Status.COMPLETED
         assert end_first.data["ended_by"] == ConsultationSession.EndedBy.PROVIDER
+
+
+@pytest.mark.django_db
+class TestPerMinuteBilling:
+    def setup_method(self):
+        self.user_client = APIClient()
+        self.provider_client = APIClient()
+
+        self.user = User.objects.create_user(
+            email="billing_user@example.com",
+            password="StrongPassword123!",  # pragma: allowlist secret
+            role=User.Role.USER,
+            is_email_verified=True,
+        )
+        self.provider = User.objects.create_user(
+            email="billing_provider@example.com",
+            password="StrongPassword123!",  # pragma: allowlist secret
+            role=User.Role.PROVIDER,
+            is_email_verified=True,
+        )
+        self.user_client.force_authenticate(user=self.user)
+        self.provider_client.force_authenticate(user=self.provider)
+
+    def _recharge_wallet(self, amount: str) -> None:
+        init_resp = self.user_client.post(
+            reverse("wallet:recharge-initiate"),
+            {"amount": amount},
+            format="json",
+        )
+        assert init_resp.status_code == status.HTTP_201_CREATED
+        cb_resp = self.user_client.post(
+            reverse("wallet:recharge-callback"),
+            {"reference": init_resp.data["reference"], "status": "success"},
+            format="json",
+        )
+        assert cb_resp.status_code == status.HTTP_200_OK
+
+    def _start_session(self, cost: str = "50.00") -> ConsultationSession:
+        create_resp = self.user_client.post(
+            reverse("consultations:list-create"),
+            {"per_minute_cost": cost},
+            format="json",
+        )
+        session_id = create_resp.data["id"]
+        self.user_client.post(
+            reverse("consultations:assign", kwargs={"pk": session_id}),
+            {"provider_id": self.provider.id},
+            format="json",
+        )
+        self.provider_client.post(
+            reverse("consultations:accept", kwargs={"pk": session_id}),
+        )
+        start_resp = self.user_client.post(
+            reverse("consultations:start", kwargs={"pk": session_id}),
+        )
+        assert start_resp.status_code == status.HTTP_200_OK
+        return ConsultationSession.objects.get(pk=session_id)
+
+    def test_happy_path_recharge_to_2_minute_billing_and_end(self):
+        self._recharge_wallet("300.00")
+        session = self._start_session("50.00")
+        bill_url = reverse("consultations:bill", kwargs={"pk": session.id})
+
+        two_minutes_later = session.started_at + timedelta(minutes=2, seconds=5)
+        with patch("consultations.services.timezone.now", return_value=two_minutes_later):
+            bill_resp = self.user_client.post(bill_url)
+
+        assert bill_resp.status_code == status.HTTP_200_OK
+        assert bill_resp.data["newly_billed_minutes"] == 2
+        assert Decimal(bill_resp.data["session"]["total_billed"]) == Decimal("100.00")
+
+        end_resp = self.user_client.post(
+            reverse("consultations:end", kwargs={"pk": session.id}),
+        )
+        assert end_resp.status_code == status.HTTP_200_OK
+        assert end_resp.data["status"] == ConsultationSession.Status.COMPLETED
+
+        wallet = Wallet.objects.get(user=self.user)
+        assert wallet.balance == Decimal("200.00")
+
+    def test_balance_runs_out_auto_ends_session_without_negative_wallet(self):
+        # Start with 290.00 (enough for 5x50=250 start, and 5 full minutes leaves 40.00)
+        self._recharge_wallet("290.00")
+        session = self._start_session("50.00")
+        bill_url = reverse("consultations:bill", kwargs={"pk": session.id})
+
+        # At 6 minutes elapsed: 5 minutes billed (250.00), 6th minute needs 50.00 > 40.00 remaining
+        six_minutes_later = session.started_at + timedelta(minutes=6)
+        with patch("consultations.services.timezone.now", return_value=six_minutes_later):
+            bill_resp = self.user_client.post(bill_url)
+
+        assert bill_resp.status_code == status.HTTP_200_OK
+        session.refresh_from_db()
+        wallet = Wallet.objects.get(user=self.user)
+
+        assert session.status == ConsultationSession.Status.COMPLETED
+        assert session.ended_by == ConsultationSession.EndedBy.SYSTEM
+        assert session.end_reason == "Insufficient Balance"
+        assert session.billed_minutes == 5
+        assert session.total_billed == Decimal("250.00")
+        assert wallet.balance == Decimal("40.00")
+
+    def test_duplicate_billing_does_not_charge_same_minute_twice(self):
+        self._recharge_wallet("300.00")
+        session = self._start_session("50.00")
+        bill_url = reverse("consultations:bill", kwargs={"pk": session.id})
+
+        one_minute_later = session.started_at + timedelta(minutes=1, seconds=10)
+        with patch("consultations.services.timezone.now", return_value=one_minute_later):
+            first_bill = self.user_client.post(bill_url)
+            second_bill = self.user_client.post(bill_url)
+
+        assert first_bill.status_code == status.HTTP_200_OK
+        assert first_bill.data["newly_billed_minutes"] == 1
+        assert second_bill.status_code == status.HTTP_200_OK
+        assert second_bill.data["newly_billed_minutes"] == 0
+
+        wallet = Wallet.objects.get(user=self.user)
+        assert wallet.balance == Decimal("250.00")
+        assert BillingRecord.objects.filter(session=session).count() == 1
+        assert timezone.now() is not None
