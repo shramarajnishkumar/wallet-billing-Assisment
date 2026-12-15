@@ -201,6 +201,118 @@ erDiagram
 
 ---
 
-## AI Tool Disclosure
+## Step-by-Step API Usage Guide
 
-AI coding assistance (Google Antigravity) was used to scaffold the Django project structure, draft service/view/test boilerplate, and configure `pre-commit` / `ruff` / `detect-secrets` tooling. All business logic, state transitions, database constraints, and test scenarios were reviewed and verified against the assignment requirements.
+You can import [wallet_billing.postman_collection.json](wallet_billing.postman_collection.json) into Postman or call the endpoints directly using `curl` / PowerShell.
+
+> **Postman Setup**: After importing `wallet_billing.postman_collection.json`, open the collection's **Variables** tab, set **`webhook_secret`** (Current value) to your `.env` `WEBHOOK_SECRET`, and save (`Ctrl+S`). Leave **`webhook_signature`** blank—the collection's Pre-request Script computes `X-Signature` automatically.
+
+### Step 1: Register & Verify a `USER` Account
+1. **Register**:
+   ```http
+   POST /api/auth/register/
+   Content-Type: application/json
+
+   {"email": "user@example.com", "password": "<YOUR_PASSWORD>"}
+   ```
+2. **Verify Email**: Copy the verification URL printed in the `runserver` console and open/send `GET /api/auth/verify-email/<uidb64>/<token>/`.
+3. **Login**:
+   ```http
+   POST /api/auth/login/
+   Content-Type: application/json
+
+   {"email": "user@example.com", "password": "<YOUR_PASSWORD>"}
+   ```
+   Use the returned `access` token as `Authorization: Bearer <access_token>`.
+
+### Step 2: Create & Login as a `PROVIDER`
+Public registration always assigns the `USER` role. Create a verified `PROVIDER` via `python manage.py shell`:
+```python
+from accounts.models import User
+User.objects.create_user(
+    email="provider@example.com",
+    password="<YOUR_PASSWORD>",
+    role=User.Role.PROVIDER,
+    is_email_verified=True,
+)
+```
+Then log in via `POST /api/auth/login/` to get the provider's `access` token and `user.id` (`provider_id`).
+
+### Step 3: Check Wallet & Complete Mock Recharge
+1. **Check Balance**: `GET /api/wallet/` (starts at `"0.00"`).
+2. **Initiate Recharge** (as `USER`):
+   ```http
+   POST /api/wallet/recharge/
+   Authorization: Bearer <user_access_token>
+   Content-Type: application/json
+
+   {"amount": "250.00"}
+   ```
+   Copy the returned `reference`.
+3. **Trigger Webhook Callback**: Send `POST /api/wallet/recharge/callback/` with an `X-Signature` header equal to the HMAC-SHA256 hex digest of the **exact raw JSON body** using `WEBHOOK_SECRET`:
+   ```powershell
+   $secret = "<YOUR_WEBHOOK_SECRET>"
+   $body = '{"reference":"<RECHARGE_REFERENCE>","status":"success","amount":"250.00"}'
+   $hmac = New-Object System.Security.Cryptography.HMACSHA256
+   $hmac.Key = [Text.Encoding]::UTF8.GetBytes($secret)
+   $sig = (($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($body))) | ForEach-Object { $_.ToString("x2") }) -join ""
+
+   Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/wallet/recharge/callback/" `
+     -Method Post -ContentType "application/json" -Headers @{ "X-Signature" = $sig } -Body $body
+   ```
+   Sending the same callback again returns `200 OK` with `"credited": false` (idempotent).
+
+### Step 4: Consultation Session Lifecycle & Billing
+1. **Create Session** (as `USER`):
+   `POST /api/sessions/` with `{"per_minute_cost": "50.00"}` → status `unassigned`.
+2. **Assign Provider** (as `USER`):
+   `POST /api/sessions/<id>/assign/` with `{"provider_id": <provider_id>}` → status `assigned`.
+3. **Accept Session** (as `PROVIDER`):
+   `POST /api/sessions/<id>/accept/` → status `accepted_by_provider`.
+4. **Start Session** (as `USER`, requires `balance >= 5 × per_minute_cost`):
+   `POST /api/sessions/<id>/start/` → status `in_progress`.
+5. **Trigger Per-Minute Billing** (as `USER` or `PROVIDER`):
+   `POST /api/sessions/<id>/bill/` → charges unbilled elapsed minutes. If the wallet cannot cover the next minute, the session auto-completes with `ended_by: "system"` and `end_reason: "Insufficient Balance"`.
+6. **End or Cancel Session**:
+   - Active session: `POST /api/sessions/<id>/end/` → bills any remaining unbilled time and marks `completed`.
+   - Before starting: `POST /api/sessions/<id>/cancel/` → marks `cancelled`.
+
+---
+
+## AI Usage Disclosure
+
+I used AI tools while building this project. I take responsibility for all
+code in this repository and can explain every part of it.
+
+**Tools used**
+- **Google Antigravity**: scaffolding the project structure, drafting
+  boilerplate for services, views, serializers and tests, and setting up
+  tooling (`pre-commit`, `ruff`, `detect-secrets`).
+- **Claude**: reviewing the implementation against the assignment
+  requirements, and helping me write review checklists for wallet
+  handling, billing, idempotency, and security.
+
+**How I used them**
+- I designed the overall approach myself: the session state machine, the
+  wallet and recharge models, and the per-minute billing rule.
+- AI-generated code was a starting point. I read it, ran it, and changed it
+  where it was wrong or didn't fit the requirements.
+- I used AI for review passes against the assignment's rules (state
+  transitions, wallet integrity, billing, insufficient balance,
+  idempotency, security). I did not accept findings blindly: each one was
+  reproduced with a failing test before fixing, and findings I could not
+  reproduce were dropped. At least one AI-reported issue turned out to be
+  a false positive.
+- I ran the full test suite myself and verified the six required scenarios
+  (insufficient balance, happy path, balance runs out, invalid transition,
+  duplicate recharge callback, duplicate billing).
+
+**What I verified manually**
+- Wallet balance never goes negative, and debits and credits are atomic.
+- Duplicate callbacks and duplicate billing calls do not double-credit or
+  double-charge.
+- Role and ownership checks on sessions, wallets, and transactions.
+
+**Limitations**
+- AI suggestions may contain mistakes. I reviewed them, but any remaining
+  issues are my responsibility.

@@ -1,0 +1,724 @@
+{
+  "info": {
+    "name": "Django Wallet-Based Per-Minute Session Billing",
+    "_postman_id": "8e4c1b7a-6d2f-4b9e-9c12-3f7a1d8e5c01",
+    "description": "Postman Collection for the Django Wallet-Based Per-Minute Session Billing API (Auth, Wallet & Idempotent Mock Recharge, Consultation Session State Machine, and Per-Minute Billing).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://127.0.0.1:8000",
+      "type": "string"
+    },
+    {
+      "key": "user_access_token",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "user_refresh_token",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "provider_access_token",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "provider_id",
+      "value": "2",
+      "type": "string"
+    },
+    {
+      "key": "session_id",
+      "value": "1",
+      "type": "string"
+    },
+    {
+      "key": "recharge_reference",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "recharge_amount",
+      "value": "250.00",
+      "type": "string"
+    },
+    {
+      "key": "webhook_secret",
+      "value": "replace-with-env-webhook-secret",
+      "type": "string"
+    },
+    {
+      "key": "webhook_signature",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "verify_uidb64",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "verify_token",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Auth & Accounts",
+      "item": [
+        {
+          "name": "Register User",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"user@example.com\",\n  \"password\": \"StrongPass!2026\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/auth/register/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "auth", "register", ""]
+            },
+            "description": "Register a new USER account. Check the Django server console output for the verification URL (`verify_uidb64` and `verify_token`)."
+          }
+        },
+        {
+          "name": "Verify Email",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/auth/verify-email/{{verify_uidb64}}/{{verify_token}}/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "auth", "verify-email", "{{verify_uidb64}}", "{{verify_token}}", ""]
+            },
+            "description": "Verify user email using the signed uidb64 and token printed to the Django console."
+          }
+        },
+        {
+          "name": "Resend Verification Email",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"user@example.com\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/auth/resend-verification/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "auth", "resend-verification", ""]
+            }
+          }
+        },
+        {
+          "name": "Login (User)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    pm.collectionVariables.set('user_access_token', data.access);",
+                  "    pm.collectionVariables.set('user_refresh_token', data.refresh);",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"user@example.com\",\n  \"password\": \"StrongPass!2026\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/auth/login/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "auth", "login", ""]
+            },
+            "description": "Authenticate as USER and automatically store `user_access_token` and `user_refresh_token`."
+          }
+        },
+        {
+          "name": "Login (Provider)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    pm.collectionVariables.set('provider_access_token', data.access);",
+                  "    if (data.user && data.user.id) {",
+                  "        pm.collectionVariables.set('provider_id', String(data.user.id));",
+                  "    }",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"provider@example.com\",\n  \"password\": \"ProviderPass!2026\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/auth/login/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "auth", "login", ""]
+            },
+            "description": "Authenticate as PROVIDER and automatically store `provider_access_token` and `provider_id`."
+          }
+        },
+        {
+          "name": "Google OAuth2 Login",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"id_token\": \"google-oauth2-id-token\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/auth/google/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "auth", "google", ""]
+            }
+          }
+        },
+        {
+          "name": "Refresh JWT Token",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const data = pm.response.json();",
+                  "    pm.collectionVariables.set('user_access_token', data.access);",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refresh\": \"{{user_refresh_token}}\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/auth/token/refresh/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "auth", "token", "refresh", ""]
+            }
+          }
+        },
+        {
+          "name": "Get Current User Profile (/me)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{user_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/auth/me/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "auth", "me", ""]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Wallet & Mock Recharge",
+      "item": [
+        {
+          "name": "Get Wallet Balance",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{user_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/wallet/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "wallet", ""]
+            }
+          }
+        },
+        {
+          "name": "Initiate Mock Recharge",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 201) {",
+                  "    const data = pm.response.json();",
+                  "    pm.collectionVariables.set('recharge_reference', data.reference);",
+                  "    pm.collectionVariables.set('recharge_amount', String(data.amount));",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{user_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"amount\": \"250.00\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/wallet/recharge/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "wallet", "recharge", ""]
+            },
+            "description": "Creates a pending recharge transaction and stores `recharge_reference` and `recharge_amount`."
+          }
+        },
+        {
+          "name": "Recharge Callback (Webhook - Success)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "exec": [
+                  "const secret = pm.variables.get('webhook_secret') || pm.collectionVariables.get('webhook_secret');",
+                  "const resolvedBody = pm.variables.replaceIn(pm.request.body.raw);",
+                  "const sig = CryptoJS.HmacSHA256(resolvedBody, secret).toString(CryptoJS.enc.Hex);",
+                  "pm.collectionVariables.set('webhook_signature', sig);",
+                  "pm.request.headers.upsert({ key: 'X-Signature', value: sig });"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Signature",
+                "value": "{{webhook_signature}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reference\": \"{{recharge_reference}}\",\n  \"status\": \"success\",\n  \"amount\": \"{{recharge_amount}}\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/wallet/recharge/callback/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "wallet", "recharge", "callback", ""]
+            },
+            "description": "Idempotent webhook callback. Automatically computes HMAC-SHA256 `X-Signature` using `webhook_secret`. Sending twice credits the wallet only once."
+          }
+        },
+        {
+          "name": "Recharge Callback (Webhook - Failed)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "exec": [
+                  "const secret = pm.variables.get('webhook_secret') || pm.collectionVariables.get('webhook_secret');",
+                  "const resolvedBody = pm.variables.replaceIn(pm.request.body.raw);",
+                  "const sig = CryptoJS.HmacSHA256(resolvedBody, secret).toString(CryptoJS.enc.Hex);",
+                  "pm.collectionVariables.set('webhook_signature', sig);",
+                  "pm.request.headers.upsert({ key: 'X-Signature', value: sig });"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Signature",
+                "value": "{{webhook_signature}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reference\": \"{{recharge_reference}}\",\n  \"status\": \"failed\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/wallet/recharge/callback/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "wallet", "recharge", "callback", ""]
+            }
+          }
+        },
+        {
+          "name": "List Recharge History",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{user_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/wallet/recharges/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "wallet", "recharges", ""]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Consultation Sessions & Billing",
+      "item": [
+        {
+          "name": "Create Session (User)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 201) {",
+                  "    const data = pm.response.json();",
+                  "    pm.collectionVariables.set('session_id', String(data.id));",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{user_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"per_minute_cost\": \"50.00\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/sessions/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "sessions", ""]
+            },
+            "description": "Creates an `unassigned` consultation session and stores `session_id`."
+          }
+        },
+        {
+          "name": "List Sessions",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{user_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/sessions/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "sessions", ""]
+            }
+          }
+        },
+        {
+          "name": "Retrieve Session Detail",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{user_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/sessions/{{session_id}}/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "sessions", "{{session_id}}", ""]
+            }
+          }
+        },
+        {
+          "name": "Assign Provider (User)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{user_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"provider_id\": {{provider_id}}\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/api/sessions/{{session_id}}/assign/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "sessions", "{{session_id}}", "assign", ""]
+            }
+          }
+        },
+        {
+          "name": "Accept Session (Provider)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{provider_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/sessions/{{session_id}}/accept/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "sessions", "{{session_id}}", "accept", ""]
+            }
+          }
+        },
+        {
+          "name": "Start Session (User)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{user_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/sessions/{{session_id}}/start/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "sessions", "{{session_id}}", "start", ""]
+            },
+            "description": "Starts the session (`in_progress`). Requires wallet balance >= 5 * per_minute_cost."
+          }
+        },
+        {
+          "name": "Trigger Per-Minute Billing",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{user_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/sessions/{{session_id}}/bill/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "sessions", "{{session_id}}", "bill", ""]
+            },
+            "description": "Bills elapsed unbilled minutes. Auto-completes with `ended_by=system` and `end_reason='Insufficient Balance'` if wallet cannot cover the next minute."
+          }
+        },
+        {
+          "name": "End Session (User)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{user_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/sessions/{{session_id}}/end/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "sessions", "{{session_id}}", "end", ""]
+            }
+          }
+        },
+        {
+          "name": "End Session (Provider)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{provider_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/sessions/{{session_id}}/end/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "sessions", "{{session_id}}", "end", ""]
+            }
+          }
+        },
+        {
+          "name": "Cancel Session",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{user_access_token}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/sessions/{{session_id}}/cancel/",
+              "host": ["{{base_url}}"],
+              "path": ["api", "sessions", "{{session_id}}", "cancel", ""]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
