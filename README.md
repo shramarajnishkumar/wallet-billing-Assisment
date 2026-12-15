@@ -32,7 +32,14 @@ Backend API for a paid 1:1 consultation platform built with **Django**, **Django
    ```powershell
    Copy-Item .env.example .env
    ```
-   Update `.env` with a strong `SECRET_KEY` (and `GOOGLE_CLIENT_ID` if testing Google login). Never commit `.env`.
+   Update `.env` with your values (never commit `.env`):
+   - `SECRET_KEY` (required): Django secret key
+   - `DEBUG` (default `False`): set `True` only for local dev
+   - `ALLOWED_HOSTS` (default `localhost,127.0.0.1`)
+   - `DATABASE_URL` (default `sqlite:///db.sqlite3`): PostgreSQL connection string in production
+   - `WEBHOOK_SECRET` (required): HMAC-SHA256 secret for `/api/wallet/recharge/callback/`
+   - `GOOGLE_CLIENT_ID` (optional): Google OAuth2 client ID
+   - `DEFAULT_FROM_EMAIL`, `EMAIL_BACKEND` (optional): email sender & backend
 
 4. **Apply database migrations**:
    ```powershell
@@ -54,7 +61,7 @@ Backend API for a paid 1:1 consultation platform built with **Django**, **Django
 ## Running Tests & Code Quality Checks
 
 ```powershell
-# Run the full automated test suite (15 tests)
+# Run the full automated test suite (49 tests; 1 PostgreSQL concurrency test skipped on SQLite)
 pytest -v
 
 # Run linting and formatting checks
@@ -96,6 +103,7 @@ stateDiagram-v2
 ```mermaid
 erDiagram
     USER ||--|| WALLET : owns
+    WALLET ||--o{ WALLET_TRANSACTION : records
     USER ||--o{ RECHARGE_TRANSACTION : initiates
     USER ||--o{ CONSULTATION_SESSION : books
     USER ||--o{ CONSULTATION_SESSION : provides
@@ -112,6 +120,14 @@ erDiagram
         int id PK
         int user_id FK
         decimal balance "CHECK >= 0"
+    }
+    WALLET_TRANSACTION {
+        int id PK
+        int wallet_id FK
+        string tx_type "credit | debit"
+        decimal amount "CHECK > 0"
+        decimal balance_after "CHECK >= 0"
+        string reference
     }
     RECHARGE_TRANSACTION {
         int id PK
@@ -145,13 +161,17 @@ erDiagram
 
 ## Key Implementation Decisions
 
-- **Service Layer & Concurrency Control**: All wallet mutations, recharge callbacks, state transitions, and billing calculations live in `services.py` (never in views/serializers). Critical operations wrap database reads/writes in `transaction.atomic()` with `select_for_update()` to prevent race conditions.
-- **Exact Money Arithmetic & DB Constraints**: All monetary fields use `DecimalField` (never `float`). Database `CheckConstraint`s enforce `wallet.balance >= 0.00`, `recharge.amount > 0.00`, and `session.per_minute_cost > 0.00`.
+- **Billing Rule (Ceiling & Prepaid Pay-As-You-Go)**: Elapsed session time is converted to billable minutes using ceiling rounding `(elapsed_seconds + 59) // 60` (any partial minute > 0s counts as 1 full minute; `0s` bills `0`). Users prepay into their wallet, must hold `>= 5 × per_minute_cost` to start a session, and are billed per minute as time elapses (rather than reserving the full session upfront).
+- **Why `select_for_update()` & Lock Ordering**: All wallet mutations, recharge callbacks, and billing steps run inside `@transaction.atomic` with `select_for_update()` to prevent lost updates and concurrent double-spending/double-crediting. Endpoints that touch both models always lock `ConsultationSession` before `Wallet` to prevent deadlocks.
+- **Exact Money Arithmetic & DB Constraints**: All monetary fields use `DecimalField` (never `float`). Database `CheckConstraint`s enforce `wallet.balance >= 0.00`, `wallet_tx.amount > 0.00`, `wallet_tx.balance_after >= 0.00`, `recharge.amount > 0.00`, and `session.per_minute_cost > 0.00`.
 - **Idempotency Guarantees**:
-  - **Recharges**: `RechargeTransaction.reference` is unique; `process_recharge_callback()` checks `status` under a row lock so repeated `success` webhooks return idempotently without double-crediting.
+  - **Recharges**: `RechargeTransaction.reference` is `unique=True`; `process_recharge_callback()` locks the row and atomically claims `PENDING -> status` so repeated `success` webhooks return `200` without double-crediting.
   - **Per-Minute Billing**: `BillingRecord` enforces `UniqueConstraint(fields=["session", "minute_number"])` alongside `session.billed_minutes` tracking so triggering `/bill/` multiple times for the same minute never double-charges.
 - **Single Active Session Rule**: Enforced both in `start_session()` and at the database level via a partial `UniqueConstraint` on `ConsultationSession(user)` where `status="in_progress"`.
-- **Synchronous Billing**: Exposed via `POST /api/sessions/<id>/bill/` so billing can be triggered deterministically without requiring Celery/Redis workers.
+- **Known Limitations**:
+  - **Synchronous Billing Trigger**: Billing is triggered synchronously via `POST /api/sessions/<id>/bill/` (and on `/end/`) rather than by a background Celery/Beat scheduler.
+  - **SQLite vs. PostgreSQL Concurrency**: SQLite uses database-level locking rather than true row-level `SELECT ... FOR UPDATE`; PostgreSQL is required for full concurrent row-lock behavior (`test_concurrent_start_session_allows_only_one_in_progress` is skipped on SQLite).
+  - **Rate Limiting**: DRF throttling is not yet configured on login/recharge endpoints.
 
 ---
 

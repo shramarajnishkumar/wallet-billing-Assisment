@@ -2,11 +2,12 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.db import IntegrityError, transaction
+from django.db.models import F
 from django.utils import timezone
 
 from accounts.models import User
 from consultations.models import BillingRecord, ConsultationSession
-from wallet.models import Wallet
+from wallet.models import Wallet, WalletTransaction
 
 MINIMUM_START_MINUTES = 5
 INSUFFICIENT_BALANCE_REASON = "Insufficient Balance"
@@ -34,6 +35,10 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
 
 class SessionError(Exception):
     """Base domain error for consultation session operations."""
+
+
+class PermissionDeniedError(Exception):
+    """Raised when an actor lacks permission for a session operation."""
 
 
 class InvalidTransitionError(SessionError):
@@ -70,7 +75,7 @@ def assign_session(session_id: int, acting_user: User, provider: User) -> Consul
     """Assign a provider to an unassigned session."""
     session = ConsultationSession.objects.select_for_update().get(pk=session_id)
     if session.user_id != acting_user.id:
-        raise SessionError("You do not own this consultation session.")
+        raise PermissionDeniedError("You do not own this consultation session.")
     if provider.role != User.Role.PROVIDER:
         raise SessionError("Assigned account must have the PROVIDER role.")
 
@@ -86,7 +91,7 @@ def accept_session(session_id: int, provider: User) -> ConsultationSession:
     """Provider accepts an assigned session."""
     session = ConsultationSession.objects.select_for_update().get(pk=session_id)
     if provider.role != User.Role.PROVIDER or session.provider_id != provider.id:
-        raise SessionError("Only the assigned provider can accept this session.")
+        raise PermissionDeniedError("Only the assigned provider can accept this session.")
 
     _validate_transition(session, ConsultationSession.Status.ACCEPTED_BY_PROVIDER)
     session.status = ConsultationSession.Status.ACCEPTED_BY_PROVIDER
@@ -99,7 +104,7 @@ def start_session(session_id: int, acting_user: User) -> ConsultationSession:
     """Start an accepted session if the user has no active session and >= 5x balance."""
     session = ConsultationSession.objects.select_for_update().get(pk=session_id)
     if session.user_id != acting_user.id:
-        raise SessionError("Only the session owner can start the session.")
+        raise PermissionDeniedError("Only the session owner can start the session.")
 
     _validate_transition(session, ConsultationSession.Status.IN_PROGRESS)
 
@@ -133,6 +138,7 @@ def start_session(session_id: int, acting_user: User) -> ConsultationSession:
 
 
 def _billable_minutes(elapsed_seconds: int) -> int:
+    """Compute billable minutes using ceiling rounding (any partial minute counts as 1)."""
     return (elapsed_seconds + 59) // 60
 
 
@@ -149,14 +155,33 @@ def _charge_unbilled_minutes(
     balance_ran_out = False
 
     for minute_number in range(session.billed_minutes + 1, target_minutes + 1):
-        if BillingRecord.objects.filter(session=session, minute_number=minute_number).exists():
+        existing_record = BillingRecord.objects.filter(
+            session=session, minute_number=minute_number
+        ).first()
+        if existing_record is not None:
+            session.billed_minutes += 1
+            session.total_billed += existing_record.amount
             continue
 
-        if wallet.balance < session.per_minute_cost:
+        updated = Wallet.objects.filter(
+            pk=wallet.pk,
+            balance__gte=session.per_minute_cost,
+        ).update(
+            balance=F("balance") - session.per_minute_cost,
+            updated_at=timezone.now(),
+        )
+        if updated == 0:
             balance_ran_out = True
             break
 
-        wallet.balance -= session.per_minute_cost
+        wallet.refresh_from_db(fields=["balance", "updated_at"])
+        WalletTransaction.objects.create(
+            wallet=wallet,
+            tx_type=WalletTransaction.TxType.DEBIT,
+            amount=session.per_minute_cost,
+            balance_after=wallet.balance,
+            reference=f"session:{session.id}:min:{minute_number}",
+        )
         BillingRecord.objects.create(
             session=session,
             minute_number=minute_number,
@@ -181,11 +206,11 @@ def end_session(
 
     if ended_by == ConsultationSession.EndedBy.USER:
         if actor is None or session.user_id != actor.id:
-            raise SessionError("Only the session owner can end this session.")
+            raise PermissionDeniedError("Only the session owner can end this session.")
         reason = reason or "Ended by user"
     elif ended_by == ConsultationSession.EndedBy.PROVIDER:
         if actor is None or session.provider_id != actor.id:
-            raise SessionError("Only the assigned provider can end this session.")
+            raise PermissionDeniedError("Only the assigned provider can end this session.")
         reason = reason or "Ended by provider"
     elif ended_by == ConsultationSession.EndedBy.SYSTEM:
         reason = reason or "Ended by system"
@@ -203,7 +228,7 @@ def end_session(
 
     newly_billed, balance_ran_out = _charge_unbilled_minutes(session, wallet, target_minutes)
     if newly_billed > 0:
-        wallet.save(update_fields=["balance", "updated_at"])
+        wallet.refresh_from_db(fields=["balance", "updated_at"])
 
     session.status = ConsultationSession.Status.COMPLETED
     if balance_ran_out:
@@ -237,7 +262,7 @@ def cancel_session(session_id: int, acting_user: User) -> ConsultationSession:
     """Cancel a session before it starts."""
     session = ConsultationSession.objects.select_for_update().get(pk=session_id)
     if acting_user.id not in {session.user_id, session.provider_id}:
-        raise SessionError("You are not a participant in this session.")
+        raise PermissionDeniedError("You are not a participant in this session.")
 
     _validate_transition(session, ConsultationSession.Status.CANCELLED)
     session.status = ConsultationSession.Status.CANCELLED
@@ -254,7 +279,7 @@ def cancel_session(session_id: int, acting_user: User) -> ConsultationSession:
 
 @transaction.atomic
 def bill_active_session(session_id: int, as_of=None) -> tuple[ConsultationSession, int]:
-    """Bill any unbilled whole minutes for an active session.
+    """Bill any unbilled minutes (ceiling-rounded) for an active session.
 
     If the wallet cannot cover the next billable minute, stop charging
     without letting the wallet go negative and automatically complete the
@@ -291,7 +316,7 @@ def bill_active_session(session_id: int, as_of=None) -> tuple[ConsultationSessio
         session.ended_at = session.started_at + timedelta(seconds=session.talk_seconds)
 
     if newly_billed > 0:
-        wallet.save(update_fields=["balance", "updated_at"])
+        wallet.refresh_from_db(fields=["balance", "updated_at"])
 
     session.save(
         update_fields=[

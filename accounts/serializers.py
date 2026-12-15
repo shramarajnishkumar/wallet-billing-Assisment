@@ -7,14 +7,14 @@ from accounts.models import User
 
 
 class RegisterSerializer(serializers.ModelSerializer):
-    """Validate and register a new user or provider with email and password."""
+    """Validate and register a new user with email and password."""
 
     password = serializers.CharField(write_only=True, min_length=8)
 
     class Meta:
         model = User
         fields = ("id", "email", "password", "role", "is_email_verified")
-        read_only_fields = ("id", "is_email_verified")
+        read_only_fields = ("id", "role", "is_email_verified")
 
     def validate_email(self, value: str) -> str:
         normalized = User.objects.normalize_email(value)
@@ -30,7 +30,7 @@ class RegisterSerializer(serializers.ModelSerializer):
         return User.objects.create_user(
             email=validated_data["email"],
             password=validated_data["password"],
-            role=validated_data.get("role", User.Role.USER),
+            role=User.Role.USER,
             auth_provider=User.AuthProvider.EMAIL,
         )
 
@@ -39,6 +39,8 @@ class EmailTokenObtainPairSerializer(TokenObtainPairSerializer):
     """Issue JWT tokens only after the user's email address is verified."""
 
     def validate(self, attrs: dict) -> dict:
+        if self.username_field in attrs and isinstance(attrs[self.username_field], str):
+            attrs[self.username_field] = User.objects.normalize_email(attrs[self.username_field])
         data = super().validate(attrs)
         if not self.user.is_email_verified:
             raise AuthenticationFailed(
@@ -56,10 +58,9 @@ class ResendVerificationSerializer(serializers.Serializer):
 
 
 class GoogleLoginSerializer(serializers.Serializer):
-    """Validate a Google OAuth2 ID token and optional role for first-time login."""
+    """Validate a Google OAuth2 ID token."""
 
     id_token = serializers.CharField(write_only=True)
-    role = serializers.ChoiceField(choices=User.Role.choices, default=User.Role.USER)
 
 
 class UserProfileSerializer(serializers.ModelSerializer):

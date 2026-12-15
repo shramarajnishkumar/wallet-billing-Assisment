@@ -14,11 +14,17 @@ from accounts.models import User
 from consultations.models import BillingRecord, ConsultationSession
 from consultations.services import (
     INSUFFICIENT_BALANCE_REASON,
+    PermissionDeniedError,
     SessionError,
+    accept_session,
+    assign_session,
     bill_active_session,
+    cancel_session,
+    end_session,
     start_session,
 )
 from wallet.models import Wallet
+from wallet.tests import post_signed_callback
 
 
 @pytest.mark.django_db
@@ -152,10 +158,9 @@ class TestPerMinuteBilling:
             format="json",
         )
         assert init_resp.status_code == status.HTTP_201_CREATED
-        cb_resp = self.user_client.post(
-            reverse("wallet:recharge-callback"),
+        cb_resp = post_signed_callback(
+            self.user_client,
             {"reference": init_resp.data["reference"], "status": "success"},
-            format="json",
         )
         assert cb_resp.status_code == status.HTTP_200_OK
 
@@ -222,6 +227,19 @@ class TestPerMinuteBilling:
         assert session.end_reason == INSUFFICIENT_BALANCE_REASON
         assert session.billed_minutes == 5
         assert session.total_billed == Decimal("250.00")
+        assert session.talk_seconds == 300
+        assert session.ended_at == session.started_at + timedelta(seconds=300)
+        assert wallet.balance == Decimal("40.00")
+
+        # Provider calling bill or end after auto-end must not double-charge or 500
+        provider_bill = self.provider_client.post(bill_url)
+        assert provider_bill.status_code == status.HTTP_200_OK
+        assert provider_bill.data["newly_billed_minutes"] == 0
+        provider_end = self.provider_client.post(
+            reverse("consultations:end", kwargs={"pk": session.id}),
+        )
+        assert provider_end.status_code == status.HTTP_400_BAD_REQUEST
+        wallet.refresh_from_db()
         assert wallet.balance == Decimal("40.00")
 
     def test_duplicate_billing_does_not_charge_same_minute_twice(self):
@@ -441,6 +459,8 @@ class TestEndSessionBillingAndTalkSeconds:
             )
 
         assert resp.status_code == status.HTTP_200_OK
+        assert resp.data["ended_by"] == "system"
+        assert resp.data["end_reason"] == "Insufficient Balance"
         session.refresh_from_db()
         wallet.refresh_from_db()
         assert session.billed_minutes == 2
@@ -466,6 +486,23 @@ class TestEndSessionBillingAndTalkSeconds:
         assert session.billed_minutes == 2
         assert session.ended_by == ConsultationSession.EndedBy.SYSTEM
         assert session.end_reason == INSUFFICIENT_BALANCE_REASON
+
+    def test_user_ends_at_90s_bills_partial_minute_by_ceil(self):
+        session = self._setup_in_progress(balance="500.00", cost="50.00")
+        end_time = session.started_at + timedelta(seconds=90)
+
+        with patch("consultations.services.timezone.now", return_value=end_time):
+            resp = self.user_client.post(
+                reverse("consultations:end", kwargs={"pk": session.id}),
+            )
+
+        assert resp.status_code == status.HTTP_200_OK
+        session.refresh_from_db()
+        wallet = Wallet.objects.get(user=self.user)
+        assert session.billed_minutes == 2
+        assert session.total_billed == Decimal("100.00")
+        assert session.talk_seconds == 90
+        assert wallet.balance == Decimal("400.00")
 
     def test_end_at_0s_charges_nothing(self):
         session = self._setup_in_progress(balance="500.00", cost="50.00")
@@ -607,3 +644,235 @@ def test_bill_then_end_matches_end_only_across_elapsed_seconds(
     assert wallet_a.balance == Decimal("500.00") - Decimal(expected_minutes) * Decimal("50.00")
     assert ended_a.talk_seconds == elapsed_seconds
     assert ended_b.talk_seconds == elapsed_seconds
+
+
+@pytest.mark.django_db
+class TestSessionAuthorizationStatusCodes:
+    def setup_method(self):
+        self.owner = User.objects.create_user(
+            email="auth_owner@example.com",
+            password="StrongPassword123!",  # pragma: allowlist secret
+            role=User.Role.USER,
+            is_email_verified=True,
+        )
+        self.other_user = User.objects.create_user(
+            email="auth_other_user@example.com",
+            password="StrongPassword123!",  # pragma: allowlist secret
+            role=User.Role.USER,
+            is_email_verified=True,
+        )
+        self.provider = User.objects.create_user(
+            email="auth_provider@example.com",
+            password="StrongPassword123!",  # pragma: allowlist secret
+            role=User.Role.PROVIDER,
+            is_email_verified=True,
+        )
+        self.other_provider = User.objects.create_user(
+            email="auth_other_provider@example.com",
+            password="StrongPassword123!",  # pragma: allowlist secret
+            role=User.Role.PROVIDER,
+            is_email_verified=True,
+        )
+        self.owner_client = APIClient()
+        self.other_user_client = APIClient()
+        self.provider_client = APIClient()
+        self.other_provider_client = APIClient()
+        self.owner_client.force_authenticate(user=self.owner)
+        self.other_user_client.force_authenticate(user=self.other_user)
+        self.provider_client.force_authenticate(user=self.provider)
+        self.other_provider_client.force_authenticate(user=self.other_provider)
+
+        wallet = Wallet.objects.get(user=self.owner)
+        wallet.balance = Decimal("500.00")
+        wallet.save(update_fields=["balance"])
+
+    def _create_session(
+        self, session_status: str, with_provider: bool = True
+    ) -> ConsultationSession:
+        return ConsultationSession.objects.create(
+            user=self.owner,
+            provider=self.provider if with_provider else None,
+            per_minute_cost=Decimal("50.00"),
+            status=session_status,
+            started_at=(
+                timezone.now() if session_status == ConsultationSession.Status.IN_PROGRESS else None
+            ),
+        )
+
+    def test_non_participant_user_gets_404_on_all_session_actions(self):
+        unassigned = self._create_session(
+            ConsultationSession.Status.UNASSIGNED, with_provider=False
+        )
+        accepted = self._create_session(ConsultationSession.Status.ACCEPTED_BY_PROVIDER)
+        in_progress = self._create_session(ConsultationSession.Status.IN_PROGRESS)
+
+        assign_resp = self.other_user_client.post(
+            reverse("consultations:assign", kwargs={"pk": unassigned.pk}),
+            {"provider_id": self.provider.id},
+            format="json",
+        )
+        assert assign_resp.status_code == status.HTTP_404_NOT_FOUND
+        unassigned.refresh_from_db()
+        assert unassigned.status == ConsultationSession.Status.UNASSIGNED
+        assert unassigned.provider_id is None
+
+        start_resp = self.other_user_client.post(
+            reverse("consultations:start", kwargs={"pk": accepted.pk}),
+        )
+        assert start_resp.status_code == status.HTTP_404_NOT_FOUND
+        accepted.refresh_from_db()
+        assert accepted.status == ConsultationSession.Status.ACCEPTED_BY_PROVIDER
+        assert accepted.started_at is None
+
+        cancel_resp = self.other_user_client.post(
+            reverse("consultations:cancel", kwargs={"pk": accepted.pk}),
+        )
+        assert cancel_resp.status_code == status.HTTP_404_NOT_FOUND
+        accepted.refresh_from_db()
+        assert accepted.status == ConsultationSession.Status.ACCEPTED_BY_PROVIDER
+
+        end_resp = self.other_user_client.post(
+            reverse("consultations:end", kwargs={"pk": in_progress.pk}),
+        )
+        assert end_resp.status_code == status.HTTP_404_NOT_FOUND
+        in_progress.refresh_from_db()
+        assert in_progress.status == ConsultationSession.Status.IN_PROGRESS
+        assert in_progress.ended_at is None
+
+        bill_resp = self.other_user_client.post(
+            reverse("consultations:bill", kwargs={"pk": in_progress.pk}),
+        )
+        assert bill_resp.status_code == status.HTTP_404_NOT_FOUND
+        in_progress.refresh_from_db()
+        assert in_progress.billed_minutes == 0
+        assert Wallet.objects.get(user=self.owner).balance == Decimal("500.00")
+
+    def test_other_provider_gets_404_on_accept_and_end(self):
+        assigned = self._create_session(ConsultationSession.Status.ASSIGNED)
+        in_progress = self._create_session(ConsultationSession.Status.IN_PROGRESS)
+
+        accept_resp = self.other_provider_client.post(
+            reverse("consultations:accept", kwargs={"pk": assigned.pk}),
+        )
+        assert accept_resp.status_code == status.HTTP_404_NOT_FOUND
+        assigned.refresh_from_db()
+        assert assigned.status == ConsultationSession.Status.ASSIGNED
+
+        end_resp = self.other_provider_client.post(
+            reverse("consultations:end", kwargs={"pk": in_progress.pk}),
+        )
+        assert end_resp.status_code == status.HTTP_404_NOT_FOUND
+        in_progress.refresh_from_db()
+        assert in_progress.status == ConsultationSession.Status.IN_PROGRESS
+        assert in_progress.ended_at is None
+
+    def test_participant_wrong_action_returns_403_and_leaves_data_unchanged(self):
+        unassigned = self._create_session(
+            ConsultationSession.Status.UNASSIGNED, with_provider=False
+        )
+        assigned = self._create_session(ConsultationSession.Status.ASSIGNED)
+        accepted = self._create_session(ConsultationSession.Status.ACCEPTED_BY_PROVIDER)
+
+        assign_by_provider = self.provider_client.post(
+            reverse("consultations:assign", kwargs={"pk": unassigned.pk}),
+            {"provider_id": self.provider.id},
+            format="json",
+        )
+        assert assign_by_provider.status_code == status.HTTP_403_FORBIDDEN
+        unassigned.refresh_from_db()
+        assert unassigned.status == ConsultationSession.Status.UNASSIGNED
+        assert unassigned.provider_id is None
+
+        start_by_provider = self.provider_client.post(
+            reverse("consultations:start", kwargs={"pk": accepted.pk}),
+        )
+        assert start_by_provider.status_code == status.HTTP_403_FORBIDDEN
+        accepted.refresh_from_db()
+        assert accepted.status == ConsultationSession.Status.ACCEPTED_BY_PROVIDER
+        assert accepted.started_at is None
+
+        accept_by_owner = self.owner_client.post(
+            reverse("consultations:accept", kwargs={"pk": assigned.pk}),
+        )
+        assert accept_by_owner.status_code == status.HTTP_403_FORBIDDEN
+        assigned.refresh_from_db()
+        assert assigned.status == ConsultationSession.Status.ASSIGNED
+
+    def test_owner_calling_end_before_start_returns_400_and_leaves_data_unchanged(self):
+        accepted = self._create_session(ConsultationSession.Status.ACCEPTED_BY_PROVIDER)
+
+        resp = self.owner_client.post(
+            reverse("consultations:end", kwargs={"pk": accepted.pk}),
+        )
+        assert resp.status_code == status.HTTP_400_BAD_REQUEST
+        accepted.refresh_from_db()
+        assert accepted.status == ConsultationSession.Status.ACCEPTED_BY_PROVIDER
+        assert accepted.ended_at is None
+        assert Wallet.objects.get(user=self.owner).balance == Decimal("500.00")
+
+    def test_service_permission_error_precedes_invalid_transition_error(self):
+        completed = self._create_session(ConsultationSession.Status.COMPLETED)
+
+        with pytest.raises(PermissionDeniedError):
+            assign_session(completed.pk, acting_user=self.other_user, provider=self.provider)
+        with pytest.raises(PermissionDeniedError):
+            accept_session(completed.pk, provider=self.other_provider)
+        with pytest.raises(PermissionDeniedError):
+            start_session(completed.pk, acting_user=self.other_user)
+        with pytest.raises(PermissionDeniedError):
+            end_session(
+                completed.pk,
+                actor=self.other_user,
+                ended_by=ConsultationSession.EndedBy.USER,
+            )
+        with pytest.raises(PermissionDeniedError):
+            cancel_session(completed.pk, acting_user=self.other_user)
+
+
+@pytest.mark.django_db
+def test_charge_unbilled_minutes_reconciles_existing_billing_record():
+    user = User.objects.create_user(
+        email="ledger_sync_user@example.com",
+        password="StrongPassword123!",  # pragma: allowlist secret
+        role=User.Role.USER,
+        is_email_verified=True,
+    )
+    provider = User.objects.create_user(
+        email="ledger_sync_provider@example.com",
+        password="StrongPassword123!",  # pragma: allowlist secret
+        role=User.Role.PROVIDER,
+        is_email_verified=True,
+    )
+    wallet = Wallet.objects.get(user=user)
+    wallet.balance = Decimal("200.00")
+    wallet.save(update_fields=["balance"])
+
+    started_at = timezone.now()
+    session = ConsultationSession.objects.create(
+        user=user,
+        provider=provider,
+        per_minute_cost=Decimal("50.00"),
+        status=ConsultationSession.Status.IN_PROGRESS,
+        started_at=started_at,
+        billed_minutes=0,
+        total_billed=Decimal("0.00"),
+    )
+    # Simulate an existing ledger record for minute 1 while session counters lag behind.
+    BillingRecord.objects.create(
+        session=session,
+        minute_number=1,
+        amount=Decimal("50.00"),
+    )
+
+    billed_session, newly_billed = bill_active_session(
+        session.id,
+        as_of=started_at + timedelta(seconds=90),
+    )
+
+    wallet.refresh_from_db()
+    assert newly_billed == 1
+    assert billed_session.billed_minutes == 2
+    assert billed_session.total_billed == Decimal("100.00")
+    # Wallet is only debited once (for minute 2); minute 1 already had a BillingRecord.
+    assert wallet.balance == Decimal("150.00")
+    assert BillingRecord.objects.filter(session=session).count() == 2

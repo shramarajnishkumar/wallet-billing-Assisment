@@ -137,6 +137,11 @@ REST_FRAMEWORK = {
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ),
     "DEFAULT_PERMISSION_CLASSES": ("rest_framework.permissions.IsAuthenticated",),
+    "DEFAULT_THROTTLE_CLASSES": ("rest_framework.throttling.ScopedRateThrottle",),
+    "DEFAULT_THROTTLE_RATES": {
+        "login": "10/min",
+        "recharge": "20/min",
+    },
 }
 
 SIMPLE_JWT = {
@@ -148,8 +153,10 @@ SIMPLE_JWT = {
 DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="noreply@walletbilling.local")
 GOOGLE_CLIENT_ID = env("GOOGLE_CLIENT_ID", default="")
 
-MAILERS = {
-    "default": {
-        "BACKEND": "django.core.mail.backends.console.EmailBackend",
-    },
-}
+# Webhooks
+WEBHOOK_SECRET = env("WEBHOOK_SECRET")
+
+EMAIL_BACKEND = env(
+    "EMAIL_BACKEND",
+    default="django.core.mail.backends.console.EmailBackend",
+)

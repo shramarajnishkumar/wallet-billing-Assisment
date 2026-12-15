@@ -1,3 +1,7 @@
+import hashlib
+import hmac
+
+from django.conf import settings
 from rest_framework import generics, status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
@@ -33,6 +37,7 @@ class RechargeInitiateView(APIView):
     """Initiate a pending mock wallet recharge for the authenticated user."""
 
     permission_classes = [IsUserRole]
+    throttle_scope = "recharge"
 
     def post(self, request):
         serializer = RechargeInitiateSerializer(data=request.data)
@@ -51,18 +56,39 @@ class RechargeInitiateView(APIView):
         )
 
 
+def _is_valid_webhook_signature(raw_body: bytes, signature: str | None) -> bool:
+    """Verify the X-Signature HMAC-SHA256 hex digest against WEBHOOK_SECRET."""
+    if not signature or not settings.WEBHOOK_SECRET:
+        return False
+    expected = hmac.new(
+        settings.WEBHOOK_SECRET.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(expected.encode("utf-8"), signature.encode("utf-8"))
+
+
 class RechargeCallbackView(APIView):
     """Mock payment gateway callback that credits the wallet at most once."""
 
     permission_classes = [AllowAny]
 
     def post(self, request):
+        raw_body = request.body
+        signature = request.headers.get("X-Signature")
+        if not _is_valid_webhook_signature(raw_body, signature):
+            return Response(
+                {"detail": "Invalid signature."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         serializer = RechargeCallbackSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
             recharge_tx, credited_now = process_recharge_callback(
                 reference=serializer.validated_data["reference"],
                 callback_status=serializer.validated_data["status"],
+                amount=serializer.validated_data.get("amount"),
             )
         except WalletError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)

@@ -60,6 +60,7 @@ class ResendVerificationView(APIView):
     """Re-send the verification email without leaking whether the email exists."""
 
     permission_classes = [AllowAny]
+    throttle_scope = "login"
 
     def post(self, request):
         serializer = ResendVerificationSerializer(data=request.data)
@@ -78,12 +79,14 @@ class EmailTokenObtainPairView(TokenObtainPairView):
     """JWT login endpoint requiring email, password, and verified email."""
 
     serializer_class = EmailTokenObtainPairSerializer
+    throttle_scope = "login"
 
 
 class GoogleLoginView(APIView):
     """Authenticate or register a user using a verified Google ID token."""
 
     permission_classes = [AllowAny]
+    throttle_scope = "login"
 
     def post(self, request):
         serializer = GoogleLoginSerializer(data=request.data)
@@ -91,7 +94,7 @@ class GoogleLoginView(APIView):
         try:
             user = authenticate_with_google(
                 raw_id_token=serializer.validated_data["id_token"],
-                role=serializer.validated_data["role"],
+                role=User.Role.USER,
             )
         except AuthError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)

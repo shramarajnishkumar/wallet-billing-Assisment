@@ -14,6 +14,7 @@ from consultations.serializers import (
     SessionCreateSerializer,
 )
 from consultations.services import (
+    PermissionDeniedError,
     SessionError,
     accept_session,
     assign_session,
@@ -25,6 +26,10 @@ from consultations.services import (
 )
 
 
+def _participant_sessions_for(user: User):
+    return ConsultationSession.objects.filter(Q(user=user) | Q(provider=user))
+
+
 class SessionListCreateView(generics.ListCreateAPIView):
     """List sessions for the current user/provider or create a new session."""
 
@@ -32,9 +37,7 @@ class SessionListCreateView(generics.ListCreateAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return ConsultationSession.objects.filter(
-            Q(user=self.request.user) | Q(provider=self.request.user)
-        )
+        return _participant_sessions_for(self.request.user)
 
     def create(self, request, *args, **kwargs):
         if request.user.role != User.Role.USER:
@@ -65,9 +68,7 @@ class SessionDetailView(generics.RetrieveAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return ConsultationSession.objects.filter(
-            Q(user=self.request.user) | Q(provider=self.request.user)
-        )
+        return _participant_sessions_for(self.request.user)
 
 
 class SessionAssignView(APIView):
@@ -76,12 +77,14 @@ class SessionAssignView(APIView):
     permission_classes = [IsUserRole]
 
     def post(self, request, pk: int):
-        get_object_or_404(ConsultationSession, pk=pk)
+        get_object_or_404(_participant_sessions_for(request.user), pk=pk)
         serializer = SessionAssignSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         provider = get_object_or_404(User, pk=serializer.validated_data["provider_id"])
         try:
             session = assign_session(session_id=pk, acting_user=request.user, provider=provider)
+        except PermissionDeniedError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
         except SessionError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(ConsultationSessionSerializer(session).data, status=status.HTTP_200_OK)
@@ -93,9 +96,11 @@ class SessionAcceptView(APIView):
     permission_classes = [IsProviderRole]
 
     def post(self, request, pk: int):
-        get_object_or_404(ConsultationSession, pk=pk)
+        get_object_or_404(_participant_sessions_for(request.user), pk=pk)
         try:
             session = accept_session(session_id=pk, provider=request.user)
+        except PermissionDeniedError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
         except SessionError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(ConsultationSessionSerializer(session).data, status=status.HTTP_200_OK)
@@ -107,9 +112,11 @@ class SessionStartView(APIView):
     permission_classes = [IsUserRole]
 
     def post(self, request, pk: int):
-        get_object_or_404(ConsultationSession, pk=pk)
+        get_object_or_404(_participant_sessions_for(request.user), pk=pk)
         try:
             session = start_session(session_id=pk, acting_user=request.user)
+        except PermissionDeniedError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
         except SessionError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(ConsultationSessionSerializer(session).data, status=status.HTTP_200_OK)
@@ -121,7 +128,7 @@ class SessionEndView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, pk: int):
-        get_object_or_404(ConsultationSession, pk=pk)
+        get_object_or_404(_participant_sessions_for(request.user), pk=pk)
         ended_by = (
             ConsultationSession.EndedBy.PROVIDER
             if request.user.role == User.Role.PROVIDER
@@ -129,6 +136,8 @@ class SessionEndView(APIView):
         )
         try:
             session = end_session(session_id=pk, actor=request.user, ended_by=ended_by)
+        except PermissionDeniedError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
         except SessionError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(ConsultationSessionSerializer(session).data, status=status.HTTP_200_OK)
@@ -140,9 +149,11 @@ class SessionCancelView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, pk: int):
-        get_object_or_404(ConsultationSession, pk=pk)
+        get_object_or_404(_participant_sessions_for(request.user), pk=pk)
         try:
             session = cancel_session(session_id=pk, acting_user=request.user)
+        except PermissionDeniedError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
         except SessionError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(ConsultationSessionSerializer(session).data, status=status.HTTP_200_OK)
@@ -154,14 +165,11 @@ class SessionBillView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, pk: int):
-        session_obj = get_object_or_404(ConsultationSession, pk=pk)
-        if request.user.id not in {session_obj.user_id, session_obj.provider_id}:
-            return Response(
-                {"detail": "You are not a participant in this session."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+        get_object_or_404(_participant_sessions_for(request.user), pk=pk)
         try:
             session, newly_billed = bill_active_session(session_id=pk)
+        except PermissionDeniedError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
         except SessionError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
